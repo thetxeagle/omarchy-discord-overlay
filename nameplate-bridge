@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""Discord voice state as newline-delimited JSON on stdout."""
+
+import base64
+import json
+import os
+import stat
+import sys
+import struct
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import websocket
+
+# Discord's own Streamkit application by default: its token endpoint performs
+# the OAuth exchange, so no client secret has to live here. Override both to
+# authorise under your own application instead.
+CLIENT_ID = os.environ.get("NAMEPLATE_CLIENT_ID", "207646673902501888")
+CLIENT_SECRET = os.environ.get("NAMEPLATE_CLIENT_SECRET")
+TOKEN_URL = ("https://discord.com/api/oauth2/token" if CLIENT_SECRET
+             else "https://streamkit.discord.com/overlay/token")
+ORIGIN = "http://localhost:3000"
+PORTS = range(6463, 6473)
+MAX_MESSAGE_BYTES = 256 * 1024
+MAX_HTTP_BYTES = 32 * 1024
+MAX_AVATAR_BYTES = 48 * 1024
+MAX_AVATAR_PIXELS = 128
+MAX_AVATARS = 32
+MAX_OUTPUT_BYTES = 256 * 1024
+MAX_TOKEN_BYTES = 4096
+MAX_USERS = 200
+MAX_NAME_CHARS = 128
+MAX_CHANNEL_CHARS = 128
+MAX_ID_CHARS = 32
+RPC_PROCESS_NAMES = {"discord", "vesktop"}
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "nameplate"
+TOKEN_FILE = CONFIG_DIR / "token"
+
+VOICE_EVENTS = ("VOICE_STATE_CREATE", "VOICE_STATE_UPDATE", "VOICE_STATE_DELETE",
+                "SPEAKING_START", "SPEAKING_STOP")
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def safe_token_read():
+    """Read only an owner-only regular token file without following symlinks."""
+    directory_fd = None
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        directory_fd = os.open(CONFIG_DIR, os.O_RDONLY | os.O_DIRECTORY
+                                | os.O_CLOEXEC | os.O_NOFOLLOW)
+        directory = os.fstat(directory_fd)
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid():
+            raise RuntimeError("unsafe token directory")
+        os.fchmod(directory_fd, 0o700)
+        fd = os.open("token", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                     dir_fd=directory_fd)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_size <= 0
+                    or info.st_size > MAX_TOKEN_BYTES):
+                raise RuntimeError("unsafe token file")
+            value = os.read(fd, MAX_TOKEN_BYTES + 1)
+            if len(value) > MAX_TOKEN_BYTES:
+                raise RuntimeError("unsafe token file")
+            return value.decode("utf-8").strip()
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, RuntimeError) as error:
+        log(f"refusing unsafe token file: {error}")
+        return None
+    finally:
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+
+def safe_token_write(token):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    directory_fd = os.open(CONFIG_DIR, os.O_RDONLY | os.O_DIRECTORY
+                            | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        directory = os.fstat(directory_fd)
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid():
+            raise RuntimeError("unsafe token directory")
+        os.fchmod(directory_fd, 0o700)
+        encoded = token.encode("utf-8")
+        if not encoded or len(encoded) > MAX_TOKEN_BYTES or b"\n" in encoded:
+            raise RuntimeError("invalid token size")
+        fd = os.open("token", os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                     | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+        try:
+            os.fchmod(fd, 0o600)
+            written = 0
+            while written < len(encoded):
+                written += os.write(fd, encoded[written:])
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory_fd)
+
+
+def rpc_process_verified(port):
+    """Require the local TCP listener to be our user's Discord/Vesktop process."""
+    wanted_port = f"{port:04X}"
+    inode = None
+    try:
+        with open("/proc/net/tcp", encoding="ascii") as proc_net:
+            for line in proc_net:
+                fields = line.split()
+                if len(fields) > 9 and fields[1].endswith(f":{wanted_port}") and fields[3] == "0A":
+                    inode = fields[9]
+                    break
+        if not inode:
+            return False
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            try:
+                status = Path(f"/proc/{pid}/status").read_text()
+                uid_line = next(line for line in status.splitlines() if line.startswith("Uid:"))
+                if int(uid_line.split()[1]) != os.getuid():
+                    continue
+                fds = Path(f"/proc/{pid}/fd")
+                if not any(os.readlink(fd) == f"socket:[{inode}]" for fd in fds.iterdir()):
+                    continue
+                executable = os.path.realpath(f"/proc/{pid}/exe")
+                executable_info = os.stat(executable)
+                executable_name = os.path.basename(executable).lower()
+                return (executable_name in RPC_PROCESS_NAMES
+                        and stat.S_ISREG(executable_info.st_mode)
+                        and executable_info.st_uid in (0, os.getuid())
+                        and not executable_info.st_mode & 0o022)
+            except (OSError, StopIteration, ValueError, UnicodeError):
+                continue
+    except OSError:
+        return False
+    return False
+
+
+class Bridge:
+    def __init__(self):
+        self.ws = None
+        self.token = safe_token_read()
+        self.channel_id = None
+        self.channel = None
+        self.users = {}
+        self.me = None
+        self.emitted = None
+        self.backoff = 5
+        self.avatar_cache = {}
+        self.avatar_count = 0
+
+    def send(self, cmd, args=None, nonce="nameplate", evt=None):
+        payload = {"cmd": cmd, "nonce": nonce}
+        if args is not None:
+            payload["args"] = args
+        if evt is not None:
+            payload["evt"] = evt
+        self.ws.send(json.dumps(payload))
+
+    def emit(self):
+        state = {
+            "in_voice": self.channel is not None,
+            "channel": self.channel,
+            "users": sorted(self.users.values(), key=lambda u: u["name"].lower()),
+        }
+        line = json.dumps(state, separators=(",", ":"))
+        if len(line.encode("utf-8")) > MAX_OUTPUT_BYTES:
+            for user in state["users"]:
+                user.pop("avatar", None)
+                line = json.dumps(state, separators=(",", ":"))
+                if len(line.encode("utf-8")) <= MAX_OUTPUT_BYTES:
+                    break
+        if line != self.emitted:
+            print(line, flush=True)
+            self.emitted = line
+
+    def connect(self):
+        for port in PORTS:
+            try:
+                self.ws = websocket.create_connection(
+                    f"ws://127.0.0.1:{port}/?v=1&client_id={CLIENT_ID}",
+                    origin=ORIGIN, timeout=5)
+                if not rpc_process_verified(port):
+                    log(f"refusing unverified RPC listener on port {port}")
+                    self.ws.close()
+                    self.ws = None
+                    continue
+                # Blocking reads from here on: Discord sends nothing between
+                # events, and the connect timeout would end the session.
+                self.ws.settimeout(None)
+                log(f"connected on port {port}")
+                return True
+            except Exception:
+                continue
+        return False
+
+    def authorize(self):
+        if self.token:
+            self.send("AUTHENTICATE", {"access_token": self.token})
+        else:
+            log("requesting authorisation, approve the dialog in Discord")
+            self.send("AUTHORIZE", {"client_id": CLIENT_ID, "scopes": ["rpc"]})
+
+    def exchange_code(self, code):
+        if CLIENT_SECRET:
+            body = urllib.parse.urlencode({
+                "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET,
+                "grant_type": "authorization_code", "code": code}).encode()
+            headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        else:
+            body = json.dumps({"code": code}).encode()
+            # Streamkit sits behind Cloudflare, which answers a default urllib
+            # User-Agent with 403 error 1010. Ask as a browser would.
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                               "(KHTML, like Gecko) Chrome/140.0 Safari/537.36"),
+                "Origin": "https://streamkit.discord.com",
+                "Referer": "https://streamkit.discord.com/overlay",
+            }
+        request = urllib.request.Request(TOKEN_URL, data=body, headers=headers)
+        with urllib.request.urlopen(request, timeout=10) as response:
+            response_body = response.read(MAX_HTTP_BYTES + 1)
+        if len(response_body) > MAX_HTTP_BYTES:
+            raise RuntimeError("token response exceeds size limit")
+        token = json.loads(response_body).get("access_token")
+        if not token:
+            raise RuntimeError("no access_token in Streamkit response")
+        safe_token_write(token)
+        self.token = token
+        self.send("AUTHENTICATE", {"access_token": token})
+
+    def subscribe_channel(self, channel_id, subscribe=True):
+        cmd = "SUBSCRIBE" if subscribe else "UNSUBSCRIBE"
+        for event in VOICE_EVENTS:
+            self.send(cmd, {"channel_id": channel_id}, evt=event)
+
+    def set_channel(self, channel_id):
+        if self.channel_id == channel_id:
+            return
+        if self.channel_id:
+            self.subscribe_channel(self.channel_id, subscribe=False)
+        self.channel_id = channel_id
+        self.users = {}
+        self.avatar_cache = {}
+        self.avatar_count = 0
+        self.channel = None
+        if channel_id:
+            self.subscribe_channel(channel_id)
+            self.send("GET_CHANNEL", {"channel_id": channel_id}, nonce="channel")
+        else:
+            self.emit()
+
+    def fetch_avatar(self, uid, avatar_hash):
+        """Fetch only Discord CDN PNGs, with strict size and dimension limits."""
+        cache_key = (uid, str(avatar_hash or "default"))
+        if cache_key in self.avatar_cache:
+            return self.avatar_cache[cache_key]
+        if self.avatar_count >= MAX_AVATARS:
+            return None
+        avatar_hash = str(avatar_hash or "")
+        if avatar_hash:
+            if not all(c.isalnum() or c in "_-" for c in avatar_hash):
+                return None
+            url = f"https://cdn.discordapp.com/avatars/{uid}/{avatar_hash}.png?size=64"
+        else:
+            url = f"https://cdn.discordapp.com/embed/avatars/{(int(uid) >> 22) % 6}.png"
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "nameplate/1"})
+            with urllib.request.urlopen(request, timeout=3) as response:
+                body = response.read(MAX_AVATAR_BYTES + 1)
+            if len(body) > MAX_AVATAR_BYTES or not body.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise RuntimeError("avatar image rejected")
+            width, height = struct.unpack(">II", body[16:24])
+            if not (0 < width <= MAX_AVATAR_PIXELS and 0 < height <= MAX_AVATAR_PIXELS):
+                raise RuntimeError("avatar dimensions rejected")
+            value = "data:image/png;base64," + base64.b64encode(body).decode("ascii")
+        except (OSError, ValueError, struct.error, RuntimeError):
+            value = None
+        self.avatar_cache[cache_key] = value
+        self.avatar_count += 1
+        return value
+
+    def add_user(self, state):
+        if not isinstance(state, dict):
+            return
+        user = state.get("user", {})
+        if not isinstance(user, dict):
+            return
+        uid = user.get("id")
+        if not uid or not str(uid).isdigit() or len(str(uid)) > MAX_ID_CHARS:
+            return
+        uid = str(uid)
+        name = state.get("nick") or user.get("global_name") or user.get("username", "?")
+        name = str(name)[:MAX_NAME_CHARS]
+        voice_state = state.get("voice_state", {})
+        if not isinstance(voice_state, dict):
+            voice_state = {}
+        avatar = self.fetch_avatar(uid, user.get("avatar"))
+        self.users[uid] = {
+            "id": uid,
+            "name": name or "?",
+            "initials": (name or "?").strip()[:2].upper(),
+            "speaking": self.users.get(uid, {}).get("speaking", False),
+            "self": uid == str(self.me),
+            "mute": bool(state.get("mute") or voice_state.get("mute")),
+            "deaf": bool(state.get("deaf") or voice_state.get("deaf")),
+        }
+        if avatar:
+            self.users[uid]["avatar"] = avatar
+
+    def handle(self, message):
+        if not isinstance(message, dict):
+            raise RuntimeError("invalid RPC message")
+        cmd, evt, data = message.get("cmd"), message.get("evt"), message.get("data") or {}
+        if not isinstance(data, dict):
+            data = {}
+
+        if evt == "ERROR":
+            log(f"discord error: {data.get('message')}")
+            if cmd == "AUTHENTICATE":
+                TOKEN_FILE.unlink(missing_ok=True)
+                self.token = None
+                self.authorize()
+            return
+
+        if evt == "READY":
+            self.authorize()
+        elif cmd == "AUTHORIZE":
+            try:
+                self.exchange_code(data["code"])
+            except Exception as error:
+                # Never retry straight away: each attempt costs the user another
+                # authorisation dialog.
+                self.backoff = 300
+                raise RuntimeError(f"token exchange failed: {error}") from error
+        elif cmd == "AUTHENTICATE":
+            self.me = (data.get("user") or {}).get("id")
+            self.send("SUBSCRIBE", evt="VOICE_CHANNEL_SELECT")
+            self.send("GET_SELECTED_VOICE_CHANNEL", {}, nonce="selected")
+        elif cmd in ("GET_SELECTED_VOICE_CHANNEL", "GET_CHANNEL"):
+            if not data or not data.get("id"):
+                self.set_channel(None)
+                self.emit()
+                return
+            self.set_channel(data["id"])
+            self.channel = str(data.get("name") or "")[:MAX_CHANNEL_CHARS]
+            states = data.get("voice_states", [])
+            if isinstance(states, list):
+                for state in states[:MAX_USERS]:
+                    if isinstance(state, dict):
+                        self.add_user(state)
+            self.emit()
+        elif evt == "VOICE_CHANNEL_SELECT":
+            channel_id = data.get("channel_id")
+            self.set_channel(channel_id)
+            if channel_id:
+                self.send("GET_CHANNEL", {"channel_id": channel_id}, nonce="channel")
+        elif evt in ("VOICE_STATE_CREATE", "VOICE_STATE_UPDATE"):
+            if len(self.users) < MAX_USERS or str(data.get("user", {}).get("id")) in self.users:
+                self.add_user(data)
+            self.emit()
+        elif evt == "VOICE_STATE_DELETE":
+            user = data.get("user", {})
+            if isinstance(user, dict):
+                self.users.pop(str(user.get("id")), None)
+            self.emit()
+        elif evt in ("SPEAKING_START", "SPEAKING_STOP"):
+            user = self.users.get(data.get("user_id"))
+            if user:
+                user["speaking"] = evt == "SPEAKING_START"
+                self.emit()
+
+    def run(self):
+        while True:
+            if not self.connect():
+                self.channel = self.channel_id = None
+                self.users = {}
+                self.emit()
+                time.sleep(self.backoff)
+                continue
+            try:
+                while True:
+                    raw = self.ws.recv()
+                    if isinstance(raw, bytes):
+                        size = len(raw)
+                        raw = raw.decode("utf-8")
+                    else:
+                        size = len(raw.encode("utf-8"))
+                    if size > MAX_MESSAGE_BYTES:
+                        raise RuntimeError("RPC message exceeds size limit")
+                    self.handle(json.loads(raw))
+                    self.backoff = 5
+            except Exception as error:
+                log(f"disconnected: {error}")
+                if self.backoff > 5:
+                    log(f"waiting {self.backoff}s before trying again")
+                time.sleep(self.backoff)
+            finally:
+                try:
+                    self.ws.close()
+                except Exception:
+                    pass
+                self.ws = None
+
+
+if __name__ == "__main__":
+    try:
+        Bridge().run()
+    except KeyboardInterrupt:
+        pass
